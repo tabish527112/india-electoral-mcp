@@ -1,0 +1,21 @@
+# Python & virtual environments
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+
+# Raw upstream Parquet & local working artifacts (never commit raw rolls!)
+data/raw/
+data/work/
+data/cubes/
+*.parquet
+*.duckdb
+*.duckdb.wal
+
+# Local secrets & env
+.env
+.env.*
+*.local.json

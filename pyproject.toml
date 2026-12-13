@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=69.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "india-electoral-mcp"
+version = "0.1.0"
+description = "Zero-PII Indian electoral roll Parquet cubes (<150 MB), DuckDB lakehouse ETL, and MCP server built on S1d Labs' ECI Project"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = [
+    "duckdb>=1.1.0",
+    "pyarrow>=17.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+iemcp-profile = "india_electoral_mcp.profiler:main"
+iemcp-build-cubes = "india_electoral_mcp.cube_builder:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

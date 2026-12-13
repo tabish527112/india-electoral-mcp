@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "india-electoral-mcp": {
+      "command": "india-electoral-mcp",
+      "args": ["--transport", "stdio"]
+    }
+  }
+}

@@ -121,6 +121,7 @@ def build_state_roll_cubes(
     *,
     column_overrides: dict[str, str] | None = None,
     ac_missing_parts_map: dict[int, int] | None = None,
+    partition_by_state: bool = False,
 ) -> BuildResult:
     """Aggregate one S1d Labs hashed Parquet file into zero-PII Booth/AC/State Cubes."""
     in_path = Path(input_parquet)
@@ -160,12 +161,24 @@ def build_state_roll_cubes(
             if r and r[0]:
                 inferred_roll = str(r[0]).strip().lower()
 
-        state_code = (metadata.state_code or inferred_state or "").strip().upper()
+        raw_state = (metadata.state_code or inferred_state or "").strip()
         roll_id = (metadata.roll_id or inferred_roll or "").strip().lower()
-        if not state_code:
+        if not raw_state:
             raise ValueError("state_code could not be inferred; pass --state explicitly.")
         if not roll_id:
             raise ValueError("roll_id could not be inferred; pass --roll explicitly.")
+
+        import re as _re
+        from india_electoral_mcp.reference_data import resolve_state as _resolve_state
+
+        if _re.fullmatch(r"[SU][0-9]{2}", raw_state.upper()):
+            state_code = raw_state.upper()
+        else:
+            state_code = _resolve_state(raw_state).eci_code
+        if not _re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", roll_id):
+            raise ValueError(
+                "Invalid roll_id format; must match ^[a-z0-9][a-z0-9._-]{0,63}$."
+            )
         state_name = metadata.state_name or state_code
         source_pdf_template = inferred_pdf_tmpl or ""
 
@@ -179,7 +192,8 @@ def build_state_roll_cubes(
         gender_expr = f"UPPER(TRIM(COALESCE({_col_or_null(col_map, 'gender')}, '')))"
         status_expr = f"UPPER(TRIM(COALESCE({_col_or_null(col_map, 'status_code')}, '')))"
         house_expr = f"NULLIF(TRIM(COALESCE({_col_or_null(col_map, 'house_token')}, '')), '')"
-        epic_tok_col = col_map.get("epic_token") or col_map.get("name_token")
+        # Never substitute name_token for missing epic_token (Critic P1-3)
+        epic_tok_col = col_map.get("epic_token")
         epic_tok_expr = (
             f"NULLIF(TRIM(COALESCE(CAST({_quote_ident(epic_tok_col)} AS VARCHAR), '')), '')"
             if epic_tok_col
@@ -226,7 +240,8 @@ def build_state_roll_cubes(
                 {is_house_flagged_expr} AS is_house_flagged,
                 {del_final_expr} AS deleted_in_final
             FROM read_parquet(?)
-            WHERE {ac_expr} IS NOT NULL AND {part_expr} IS NOT NULL
+            WHERE {ac_expr} BETWEEN 1 AND 65535
+              AND {part_expr} BETWEEN 1 AND 65535
         ),
         classified AS (
             SELECT
@@ -253,7 +268,9 @@ def build_state_roll_cubes(
                 house_token,
                 epic_token,
                 CASE
-                    WHEN epic_series IS NOT NULL AND LENGTH(epic_series) <= 10 THEN epic_series
+                    WHEN epic_series IS NOT NULL
+                     AND REGEXP_MATCHES(epic_series, '^(?:[A-Z0-9]{{2,5}}|[A-Z]{{2}}/[0-9]{{2}}/[0-9]{{2,3}})$')
+                    THEN epic_series
                     ELSE NULL
                 END AS epic_series_safe,
                 CASE
@@ -432,7 +449,11 @@ def build_state_roll_cubes(
             ],
         ).to_arrow_table()
 
-        booth_path = out_root / "booth_cube.parquet"
+        booth_path = (
+            out_root / "booth_cube" / f"state_code={state_code}" / f"{roll_id}.parquet"
+            if partition_by_state
+            else out_root / "booth_cube.parquet"
+        )
         booth_bytes = _write_strict_zstd_parquet(booth_table, BOOTH_CUBE_SCHEMA, booth_path)
 
         # Roll up AC Cube directly from verified Booth Cube
@@ -627,6 +648,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--missing-parts", type=int, default=0, help="Declared missing ECI PDF parts count")
     parser.add_argument("--ac-col", default=None, help="Optional override for AC column name")
     parser.add_argument("--part-col", default=None, help="Optional override for Part/Booth column name")
+    parser.add_argument(
+        "--partition-by-state",
+        action="store_true",
+        help="Write booth_cube under booth_cube/state_code=<CODE>/booth_cube.parquet",
+    )
     args = parser.parse_args(argv)
 
     overrides: dict[str, str] = {}
@@ -648,6 +674,7 @@ def main(argv: list[str] | None = None) -> int:
         args.out_dir,
         meta,
         column_overrides=overrides or None,
+        partition_by_state=args.partition_by_state,
     )
     print(json.dumps(asdict(res), indent=2))
     return 0

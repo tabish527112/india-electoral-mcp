@@ -21,22 +21,28 @@ def _write_parquet(path: Path, data: dict[str, list]) -> Path:
     return path
 
 
-def test_accepts_clean_s1d_hashed_parquet(tmp_path: Path) -> None:
+def test_accepts_clean_s1d_real_schema_with_int64_tokens_and_legacy_epic_series(tmp_path: Path) -> None:
     p = _write_parquet(
-        tmp_path / "clean_s1d.parquet",
+        tmp_path / "clean_s1d_real.parquet",
         {
-            "ac_no": [173, 173],
-            "part_no": [1, 1],
+            "roll": ["2024-ge-final", "2024-ge-final"],
+            "ac": [1, 1],
+            "part": [1, 1],
             "serial_no": [1, 2],
-            "section": ["Sector 4", "Sector 4"],
-            "name_token": ["a1b2c3d4e5f60718", "f6e5d4c3b2a19087"],
+            "source": [
+                "2024-FC-EROLLGEN-S24-1-FinalRoll-Revision2-HIN-1-WI.pdf",
+                "2024-FC-EROLLGEN-S24-1-FinalRoll-Revision2-HIN-1-WI.pdf",
+            ],
+            "epic_token": [1111111111111111, 2222222222222222],
+            "epic_format": ["modern", "old"],
+            "epic_series": ["TQO", "UP/01/001"],
+            "name_token": [3333333333333333, 4444444444444444],
             "relation_type": ["पिता", "पति"],
-            "relation_name_token": ["1122334455667788", "a1b2c3d4e5f60718"],
-            "house_token": ["h9988776655443322", "h9988776655443322"],
+            "relation_name_token": [5555555555555555, 3333333333333333],
+            "house_token": [9999999999999999, 9999999999999999],
             "age": [42, 38],
             "gender": ["M", "F"],
-            "epic_series": ["UPX", "UPX"],
-            "status_code": ["–", "S"],
+            "status_code": [None, "S2"],
         },
     )
     report = inspect_input_parquet_for_pii(p)
@@ -49,8 +55,8 @@ def test_rejects_forbidden_pii_column_names(tmp_path: Path, bad_col: str) -> Non
     p = _write_parquet(
         tmp_path / f"bad_{bad_col}.parquet",
         {
-            "ac_no": [1],
-            "part_no": [1],
+            "ac": [1],
+            "part": [1],
             bad_col: ["dummy"],
         },
     )
@@ -58,13 +64,14 @@ def test_rejects_forbidden_pii_column_names(tmp_path: Path, bad_col: str) -> Non
         inspect_input_parquet_for_pii(p)
 
 
-def test_rejects_full_epic_inside_epic_series(tmp_path: Path) -> None:
+@pytest.mark.parametrize("full_epic", ["UPX1234567", "UP/01/001/123456"])
+def test_rejects_full_modern_or_legacy_epic_inside_epic_series(tmp_path: Path, full_epic: str) -> None:
     p = _write_parquet(
         tmp_path / "full_epic.parquet",
         {
-            "ac_no": [1, 1],
-            "part_no": [1, 1],
-            "epic_series": ["UPX1234567", "UPX7654321"],
+            "ac": [1, 1],
+            "part": [1, 1],
+            "epic_series": [full_epic, full_epic],
         },
     )
     with pytest.raises(PIIGuardViolation, match="full EPIC"):
@@ -75,8 +82,8 @@ def test_rejects_plaintext_names_inside_name_token(tmp_path: Path) -> None:
     p = _write_parquet(
         tmp_path / "plaintext_token.parquet",
         {
-            "ac_no": [1, 1, 1],
-            "part_no": [1, 1, 1],
+            "ac": [1, 1, 1],
+            "part": [1, 1, 1],
             "name_token": ["Ramesh Kumar", "Sunita Devi", "Mohd Imran"],
         },
     )
@@ -88,8 +95,8 @@ def test_rejects_devanagari_plaintext_inside_relation_token(tmp_path: Path) -> N
     p = _write_parquet(
         tmp_path / "devanagari_token.parquet",
         {
-            "ac_no": [1, 1],
-            "part_no": [1, 1],
+            "ac": [1, 1],
+            "part": [1, 1],
             "relation_name_token": ["रामेश्वर", "सुनीता"],
         },
     )
@@ -101,8 +108,8 @@ def test_rejects_renamed_column_containing_indian_mobile_numbers(tmp_path: Path)
     p = _write_parquet(
         tmp_path / "sneaky_mobile.parquet",
         {
-            "ac_no": [1, 1],
-            "part_no": [1, 1],
+            "ac": [1, 1],
+            "part": [1, 1],
             "misc_notes": ["9876543210", "9123456789"],
         },
     )
@@ -110,13 +117,14 @@ def test_rejects_renamed_column_containing_indian_mobile_numbers(tmp_path: Path)
         inspect_input_parquet_for_pii(p)
 
 
-def test_output_cube_guard_blocks_hashed_tokens_and_serial_no(tmp_path: Path) -> None:
+@pytest.mark.parametrize("leaked_col", ["epic_token", "name_token", "house_token", "serial_no", "page", "box"])
+def test_output_cube_guard_blocks_hashed_tokens_and_row_locators(tmp_path: Path, leaked_col: str) -> None:
     p = _write_parquet(
-        tmp_path / "leaked_cube.parquet",
+        tmp_path / f"leaked_{leaked_col}.parquet",
         {
-            "state_code": ["UP"],
-            "name_token": ["a1b2c3d4e5f60718"],
+            "state_code": ["S24"],
+            leaked_col: [12345],
         },
     )
     with pytest.raises(PIIGuardViolation, match="Forbidden individual/PII/token column"):
-        verify_output_cube_zero_pii(p, allowed_columns=["state_code", "name_token"])
+        verify_output_cube_zero_pii(p, allowed_columns=["state_code", leaked_col])

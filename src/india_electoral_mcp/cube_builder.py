@@ -1,8 +1,8 @@
-"""Zero-PII DuckDB -> <150 MB ZSTD Parquet Cube aggregator.
+"""Zero-PII DuckDB -> <150 MB ZSTD Parquet Cube aggregator (v1.0.0-rc1).
 
 Transforms S1d Labs' deterministically hashed public Parquet files into four
 strictly validated, zero-PII Parquet artifacts:
-1. `booth_cube.parquet`          — Booth x Roll demographic & anomaly aggregates
+1. `booth_cube.parquet`          — Booth x Roll demographic, OCR-quality & anomaly aggregates
 2. `ac_cube.parquet`             — Assembly Constituency x Roll rollups
 3. `state_cube.parquet`          — State x Roll scorecard rollups
 4. `state_roll_manifest.parquet` — File SHA-256, data_quality_tier, ECI PDF template
@@ -19,7 +19,6 @@ import json
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
 
 import duckdb
 import pyarrow as pa
@@ -30,7 +29,7 @@ from india_electoral_mcp.pii_guard import (
     inspect_input_parquet_for_pii,
     verify_output_cube_zero_pii,
 )
-from india_electoral_mcp.profiler import detect_column_mapping
+from india_electoral_mcp.profiler import detect_column_mapping, infer_source_pdf_template
 from india_electoral_mcp.schema_contract import (
     AC_CUBE_SCHEMA,
     BOOTH_CUBE_SCHEMA,
@@ -50,9 +49,9 @@ from india_electoral_mcp.schema_contract import (
 class RollMetadata:
     """Explicit provenance metadata attached to a state-roll ingestion run."""
 
-    state_code: str
-    state_name: str
-    roll_id: str
+    state_code: str = ""
+    state_name: str = ""
+    roll_id: str = ""
     data_quality_tier: str = "preliminary"
     quality_note: str = ""
     missing_parts_count: int = 0
@@ -69,6 +68,9 @@ class BuildResult:
     ac_cube_path: str
     state_cube_path: str
     manifest_path: str
+    state_code: str
+    roll_id: str
+    source_pdf_template: str
     booth_rows: int
     ac_rows: int
     state_rows: int
@@ -129,9 +131,6 @@ def build_state_roll_cubes(
     if metadata.missing_parts_count < 0:
         raise ValueError("missing_parts_count must be >= 0")
 
-    state_code = metadata.state_code.strip().upper()
-    roll_id = metadata.roll_id.strip().lower()
-
     con = duckdb.connect(":memory:")
     try:
         # 1. Fail-closed zero-PII gate BEFORE any aggregation SQL runs
@@ -147,6 +146,29 @@ def build_state_roll_cubes(
                 f"(detected mapping: {col_map}). Supply --ac-col / --part-col overrides if needed."
             )
 
+        # Auto-infer official ECI state code (e.g. S24), PDF template, and roll_id when present
+        inferred_state, inferred_pdf_tmpl = infer_source_pdf_template(
+            con, in_path, col_map.get("source")
+        )
+        inferred_roll = None
+        if col_map.get("roll"):
+            qroll = _quote_ident(col_map["roll"])
+            r = con.execute(
+                f"SELECT CAST({qroll} AS VARCHAR) FROM read_parquet(?) WHERE {qroll} IS NOT NULL LIMIT 1",
+                [str(in_path)],
+            ).fetchone()
+            if r and r[0]:
+                inferred_roll = str(r[0]).strip().lower()
+
+        state_code = (metadata.state_code or inferred_state or "").strip().upper()
+        roll_id = (metadata.roll_id or inferred_roll or "").strip().lower()
+        if not state_code:
+            raise ValueError("state_code could not be inferred; pass --state explicitly.")
+        if not roll_id:
+            raise ValueError("roll_id could not be inferred; pass --roll explicitly.")
+        state_name = metadata.state_name or state_code
+        source_pdf_template = inferred_pdf_tmpl or ""
+
         ac_expr = f"TRY_CAST({_quote_ident(col_map['ac_no'])} AS INTEGER)"
         part_expr = f"TRY_CAST({_quote_ident(col_map['part_no'])} AS INTEGER)"
         age_expr = (
@@ -157,8 +179,28 @@ def build_state_roll_cubes(
         gender_expr = f"UPPER(TRIM(COALESCE({_col_or_null(col_map, 'gender')}, '')))"
         status_expr = f"UPPER(TRIM(COALESCE({_col_or_null(col_map, 'status_code')}, '')))"
         house_expr = f"NULLIF(TRIM(COALESCE({_col_or_null(col_map, 'house_token')}, '')), '')"
-        name_expr = f"NULLIF(TRIM(COALESCE({_col_or_null(col_map, 'name_token')}, '')), '')"
-        epic_expr = f"NULLIF(UPPER(TRIM(COALESCE({_col_or_null(col_map, 'epic_series')}, ''))), '')"
+        epic_tok_col = col_map.get("epic_token") or col_map.get("name_token")
+        epic_tok_expr = (
+            f"NULLIF(TRIM(COALESCE(CAST({_quote_ident(epic_tok_col)} AS VARCHAR), '')), '')"
+            if epic_tok_col
+            else "CAST(NULL AS VARCHAR)"
+        )
+        epic_series_expr = f"NULLIF(UPPER(TRIM(COALESCE({_col_or_null(col_map, 'epic_series')}, ''))), '')"
+        epic_format_expr = f"LOWER(TRIM(COALESCE({_col_or_null(col_map, 'epic_format')}, '')))"
+
+        if col_map.get("flagged_fields"):
+            qff = _quote_ident(col_map["flagged_fields"])
+            is_flagged_expr = f"(COALESCE(len({qff}), 0) > 0)"
+            is_house_flagged_expr = f"COALESCE(list_contains({qff}, 'house_no'), FALSE)"
+        else:
+            is_flagged_expr = "FALSE"
+            is_house_flagged_expr = "FALSE"
+
+        if col_map.get("deleted_in_final"):
+            qdf = _quote_ident(col_map["deleted_in_final"])
+            del_final_expr = f"COALESCE(CAST({qdf} AS BOOLEAN), FALSE)"
+        else:
+            del_final_expr = "FALSE"
 
         # Register optional per-AC missing parts map
         con.execute("CREATE TEMP TABLE ac_missing (ac_no INTEGER, ac_missing_parts UINTEGER)")
@@ -177,8 +219,12 @@ def build_state_roll_cubes(
                 {gender_expr} AS gender_norm,
                 {status_expr} AS status_norm,
                 {house_expr} AS house_token,
-                {name_expr} AS name_token,
-                {epic_expr} AS epic_series
+                {epic_tok_expr} AS epic_token,
+                {epic_series_expr} AS epic_series,
+                {epic_format_expr} AS epic_format,
+                {is_flagged_expr} AS is_flagged,
+                {is_house_flagged_expr} AS is_house_flagged,
+                {del_final_expr} AS deleted_in_final
             FROM read_parquet(?)
             WHERE {ac_expr} IS NOT NULL AND {part_expr} IS NOT NULL
         ),
@@ -194,20 +240,28 @@ def build_state_roll_cubes(
                     ELSE 'U'
                 END AS gender_cat,
                 CASE
+                    WHEN REGEXP_MATCHES(status_norm, '^E[0-9]*$') OR status_norm IN ('EXPIRED', 'DEAD') THEN 'E'
+                    WHEN REGEXP_MATCHES(status_norm, '^S[0-9S]*$') OR status_norm = 'SHIFTED' THEN 'S'
+                    WHEN REGEXP_MATCHES(status_norm, '^R[0-9]*$') OR status_norm IN ('REPEATED', 'DUPLICATE') THEN 'R'
+                    WHEN REGEXP_MATCHES(status_norm, '^M[0-9]*$') OR status_norm IN ('MISSING', 'ABSENT') THEN 'M'
+                    WHEN REGEXP_MATCHES(status_norm, '^Q[0-9]*$') OR status_norm IN ('NOT_ELIGIBLE', 'DISQUALIFIED') THEN 'Q'
+                    WHEN deleted_in_final THEN 'OTHER_DEL'
+                    WHEN REGEXP_MATCHES(status_norm, '^#[0-9]*$') THEN 'MODIFIED'
                     WHEN status_norm IN ('', '-', '–', '—', 'A', 'ACTIVE', 'NONE') THEN 'ACTIVE'
-                    WHEN status_norm IN ('E', 'EXPIRED', 'DEAD') THEN 'E'
-                    WHEN status_norm IN ('S', 'SHIFTED') THEN 'S'
-                    WHEN status_norm IN ('R', 'REPEATED', 'DUPLICATE') THEN 'R'
-                    WHEN status_norm IN ('M', 'MISSING', 'ABSENT') THEN 'M'
-                    WHEN status_norm IN ('Q', 'NOT_ELIGIBLE', 'DISQUALIFIED') THEN 'Q'
-                    ELSE 'OTHER_DEL'
+                    ELSE 'OTHER_CODE'
                 END AS status_cat,
                 house_token,
-                name_token,
+                epic_token,
                 CASE
-                    WHEN epic_series IS NOT NULL AND LENGTH(epic_series) <= 5 THEN epic_series
+                    WHEN epic_series IS NOT NULL AND LENGTH(epic_series) <= 10 THEN epic_series
                     ELSE NULL
-                END AS epic_series_safe
+                END AS epic_series_safe,
+                CASE
+                    WHEN epic_format = 'old' OR (epic_series IS NOT NULL AND CONTAINS(epic_series, '/')) THEN TRUE
+                    ELSE FALSE
+                END AS is_legacy_epic,
+                is_flagged,
+                is_house_flagged
             FROM raw_rows
         ),
         house_sizes AS (
@@ -215,7 +269,8 @@ def build_state_roll_cubes(
                 ac_no,
                 part_no,
                 house_token,
-                COUNT(*) AS h_size
+                COUNT(*) AS h_size,
+                COUNT(*) FILTER (WHERE is_house_flagged) AS h_flagged_cnt
             FROM classified
             WHERE house_token IS NOT NULL
             GROUP BY ac_no, part_no, house_token
@@ -228,6 +283,7 @@ def build_state_roll_cubes(
                 AVG(h_size) AS mean_household_size,
                 MAX(h_size) AS max_household_size,
                 COUNT(*) FILTER (WHERE h_size >= 40) AS crowded_house_40plus_count,
+                COUNT(*) FILTER (WHERE h_size >= 40 AND h_flagged_cnt = 0) AS crowded_house_40plus_unflagged_count,
                 COUNT(*) FILTER (WHERE h_size >= 100) AS crowded_house_100plus_count,
                 COUNT(*) FILTER (WHERE h_size = 1) AS single_voter_house_count
             FROM house_sizes
@@ -274,14 +330,16 @@ def build_state_roll_cubes(
                 ac_no,
                 part_no,
                 COUNT(*) AS electors_total,
-                COUNT(*) FILTER (WHERE status_cat = 'ACTIVE') AS electors_active,
-                COUNT(*) FILTER (WHERE status_cat <> 'ACTIVE') AS electors_deleted_total,
+                COUNT(*) FILTER (WHERE status_cat IN ('ACTIVE', 'MODIFIED', 'OTHER_CODE')) AS electors_active,
+                COUNT(*) FILTER (WHERE status_cat = 'MODIFIED') AS electors_modified,
+                COUNT(*) FILTER (WHERE status_cat IN ('E', 'S', 'R', 'M', 'Q', 'OTHER_DEL')) AS electors_deleted_total,
                 COUNT(*) FILTER (WHERE status_cat = 'E') AS deleted_dead_e,
                 COUNT(*) FILTER (WHERE status_cat = 'S') AS deleted_shifted_s,
                 COUNT(*) FILTER (WHERE status_cat = 'R') AS deleted_repeated_r,
                 COUNT(*) FILTER (WHERE status_cat = 'M') AS deleted_missing_m,
                 COUNT(*) FILTER (WHERE status_cat = 'Q') AS deleted_not_eligible_q,
                 COUNT(*) FILTER (WHERE status_cat = 'OTHER_DEL') AS deleted_other,
+                COUNT(*) FILTER (WHERE status_cat = 'OTHER_CODE') AS status_other_code,
                 COUNT(*) FILTER (WHERE gender_cat = 'M') AS gender_male,
                 COUNT(*) FILTER (WHERE gender_cat = 'F') AS gender_female,
                 COUNT(*) FILTER (WHERE gender_cat = 'O') AS gender_other,
@@ -296,8 +354,11 @@ def build_state_roll_cubes(
                 MEDIAN(age) FILTER (WHERE age BETWEEN 18 AND 110) AS median_age,
                 100.0 * COUNT(*) FILTER (WHERE age BETWEEN 18 AND 110 AND age % 5 = 0)
                     / NULLIF(COUNT(*) FILTER (WHERE age BETWEEN 18 AND 110), 0) AS age_heaping_pct,
-                COUNT(DISTINCT name_token) AS distinct_name_tokens,
-                GREATEST(COUNT(name_token) - COUNT(DISTINCT name_token), 0) AS within_booth_dup_name_tokens
+                COUNT(*) FILTER (WHERE is_flagged) AS flagged_rows_count,
+                COUNT(*) FILTER (WHERE is_house_flagged) AS flagged_house_rows_count,
+                COUNT(DISTINCT epic_token) AS distinct_epic_tokens,
+                GREATEST(COUNT(epic_token) - COUNT(DISTINCT epic_token), 0) AS within_booth_dup_epic_tokens,
+                100.0 * COUNT(*) FILTER (WHERE is_legacy_epic) / NULLIF(COUNT(*), 0) AS legacy_epic_share_pct
             FROM classified
             GROUP BY ac_no, part_no
         )
@@ -312,6 +373,7 @@ def build_state_roll_cubes(
                 || '/P' || LPAD(CAST(c.part_no AS VARCHAR), 4, '0') AS eci_pdf_ref,
             CAST(c.electors_total AS UINTEGER) AS electors_total,
             CAST(c.electors_active AS UINTEGER) AS electors_active,
+            CAST(c.electors_modified AS UINTEGER) AS electors_modified,
             CAST(c.electors_deleted_total AS UINTEGER) AS electors_deleted_total,
             CAST(c.deleted_dead_e AS UINTEGER) AS deleted_dead_e,
             CAST(c.deleted_shifted_s AS UINTEGER) AS deleted_shifted_s,
@@ -319,6 +381,7 @@ def build_state_roll_cubes(
             CAST(c.deleted_missing_m AS UINTEGER) AS deleted_missing_m,
             CAST(c.deleted_not_eligible_q AS UINTEGER) AS deleted_not_eligible_q,
             CAST(c.deleted_other AS UINTEGER) AS deleted_other,
+            CAST(c.status_other_code AS UINTEGER) AS status_other_code,
             CAST(c.gender_male AS UINTEGER) AS gender_male,
             CAST(c.gender_female AS UINTEGER) AS gender_female,
             CAST(c.gender_other AS UINTEGER) AS gender_other,
@@ -336,15 +399,19 @@ def build_state_roll_cubes(
             CAST(ROUND(h.mean_household_size, 2) AS FLOAT) AS mean_household_size,
             CAST(COALESCE(h.max_household_size, 0) AS UINTEGER) AS max_household_size,
             CAST(LEAST(COALESCE(h.crowded_house_40plus_count, 0), 65535) AS USMALLINT) AS crowded_house_40plus_count,
+            CAST(LEAST(COALESCE(h.crowded_house_40plus_unflagged_count, 0), 65535) AS USMALLINT) AS crowded_house_40plus_unflagged_count,
             CAST(LEAST(COALESCE(h.crowded_house_100plus_count, 0), 65535) AS USMALLINT) AS crowded_house_100plus_count,
             CAST(COALESCE(h.single_voter_house_count, 0) AS UINTEGER) AS single_voter_house_count,
-            CAST(c.distinct_name_tokens AS UINTEGER) AS distinct_name_tokens,
-            CAST(c.within_booth_dup_name_tokens AS UINTEGER) AS within_booth_dup_name_tokens,
+            CAST(c.flagged_rows_count AS UINTEGER) AS flagged_rows_count,
+            CAST(c.flagged_house_rows_count AS UINTEGER) AS flagged_house_rows_count,
+            CAST(c.distinct_epic_tokens AS UINTEGER) AS distinct_epic_tokens,
+            CAST(c.within_booth_dup_epic_tokens AS UINTEGER) AS within_booth_dup_epic_tokens,
             CAST(LEAST(COALESCE(e.distinct_epic_series, 0), 65535) AS USMALLINT) AS distinct_epic_series,
             e.top_epic_series AS top_epic_series,
             CAST(
                 ROUND(100.0 * e.top_epic_cnt / NULLIF(e.epic_nonnull_total, 0), 2) AS FLOAT
-            ) AS top_epic_series_share_pct
+            ) AS top_epic_series_share_pct,
+            CAST(ROUND(c.legacy_epic_share_pct, 2) AS FLOAT) AS legacy_epic_share_pct
         FROM core c
         LEFT JOIN house_agg h ON c.ac_no = h.ac_no AND c.part_no = h.part_no
         LEFT JOIN epic_agg e ON c.ac_no = e.ac_no AND c.part_no = e.part_no
@@ -381,6 +448,7 @@ def build_state_roll_cubes(
             CAST(COUNT(*) AS UINTEGER) AS booths_count,
             CAST(SUM(electors_total) AS UINTEGER) AS electors_total,
             CAST(SUM(electors_active) AS UINTEGER) AS electors_active,
+            CAST(SUM(electors_modified) AS UINTEGER) AS electors_modified,
             CAST(SUM(electors_deleted_total) AS UINTEGER) AS electors_deleted_total,
             CAST(
                 ROUND(
@@ -394,6 +462,7 @@ def build_state_roll_cubes(
             CAST(SUM(deleted_missing_m) AS UINTEGER) AS deleted_missing_m,
             CAST(SUM(deleted_not_eligible_q) AS UINTEGER) AS deleted_not_eligible_q,
             CAST(SUM(deleted_other) AS UINTEGER) AS deleted_other,
+            CAST(SUM(status_other_code) AS UINTEGER) AS status_other_code,
             CAST(SUM(gender_male) AS UINTEGER) AS gender_male,
             CAST(SUM(gender_female) AS UINTEGER) AS gender_female,
             CAST(SUM(gender_other) AS UINTEGER) AS gender_other,
@@ -408,7 +477,9 @@ def build_state_roll_cubes(
             CAST(SUM(age_60_plus) AS UINTEGER) AS age_60_plus,
             CAST(SUM(age_invalid_or_null) AS UINTEGER) AS age_invalid_or_null,
             CAST(SUM(distinct_houses) AS UINTEGER) AS distinct_houses_sum,
+            CAST(SUM(flagged_rows_count) AS UINTEGER) AS flagged_rows_count,
             CAST(COUNT(*) FILTER (WHERE crowded_house_40plus_count > 0) AS UINTEGER) AS crowded_house_40plus_booths,
+            CAST(COUNT(*) FILTER (WHERE crowded_house_40plus_unflagged_count > 0) AS UINTEGER) AS crowded_house_40plus_unflagged_booths,
             CAST(
                 COUNT(*) FILTER (
                     WHERE electors_total > 0
@@ -436,6 +507,7 @@ def build_state_roll_cubes(
             CAST(SUM(booths_count) AS UINTEGER) AS booths_count,
             CAST(SUM(electors_total) AS UBIGINT) AS electors_total,
             CAST(SUM(electors_active) AS UBIGINT) AS electors_active,
+            CAST(SUM(electors_modified) AS UBIGINT) AS electors_modified,
             CAST(SUM(electors_deleted_total) AS UBIGINT) AS electors_deleted_total,
             CAST(
                 ROUND(
@@ -449,6 +521,7 @@ def build_state_roll_cubes(
             CAST(SUM(deleted_missing_m) AS UBIGINT) AS deleted_missing_m,
             CAST(SUM(deleted_not_eligible_q) AS UBIGINT) AS deleted_not_eligible_q,
             CAST(SUM(deleted_other) AS UBIGINT) AS deleted_other,
+            CAST(SUM(status_other_code) AS UBIGINT) AS status_other_code,
             CAST(SUM(gender_male) AS UBIGINT) AS gender_male,
             CAST(SUM(gender_female) AS UBIGINT) AS gender_female,
             CAST(SUM(gender_other) AS UBIGINT) AS gender_other,
@@ -462,7 +535,9 @@ def build_state_roll_cubes(
             CAST(SUM(age_46_59) AS UBIGINT) AS age_46_59,
             CAST(SUM(age_60_plus) AS UBIGINT) AS age_60_plus,
             CAST(SUM(age_invalid_or_null) AS UBIGINT) AS age_invalid_or_null,
+            CAST(SUM(flagged_rows_count) AS UBIGINT) AS flagged_rows_count,
             CAST(SUM(crowded_house_40plus_booths) AS UINTEGER) AS crowded_house_40plus_booths,
+            CAST(SUM(crowded_house_40plus_unflagged_booths) AS UINTEGER) AS crowded_house_40plus_unflagged_booths,
             CAST(SUM(high_deletion_25pct_booths) AS UINTEGER) AS high_deletion_25pct_booths
         FROM read_parquet(?)
         GROUP BY state_code, roll_id
@@ -481,12 +556,11 @@ def build_state_roll_cubes(
             else 0
         )
 
-        # Write State Roll Manifest (ECI PDF URL template + SHA-256 provenance)
         manifest_table = pa.table(
             {
                 "schema_version": [SCHEMA_VERSION],
                 "state_code": [state_code],
-                "state_name": [metadata.state_name],
+                "state_name": [state_name],
                 "roll_id": [roll_id],
                 "data_quality_tier": [quality_tier],
                 "quality_note": [metadata.quality_note],
@@ -495,6 +569,7 @@ def build_state_roll_cubes(
                 "source_file_name": [in_path.name],
                 "source_file_sha256": [_sha256_file(in_path)],
                 "source_row_count": pa.array([source_row_count], type=pa.uint64()),
+                "source_pdf_template": [source_pdf_template],
                 "s1d_release_version": [metadata.s1d_release_version],
                 "eci_pdf_url_template": [metadata.eci_pdf_url_template],
                 "eci_portal_url": [metadata.eci_portal_url],
@@ -517,6 +592,9 @@ def build_state_roll_cubes(
             ac_cube_path=str(ac_path),
             state_cube_path=str(state_path),
             manifest_path=str(manifest_path),
+            state_code=state_code,
+            roll_id=roll_id,
+            source_pdf_template=source_pdf_template,
             booth_rows=booth_table.num_rows,
             ac_rows=ac_table.num_rows,
             state_rows=state_table.num_rows,
@@ -536,9 +614,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--input", required=True, type=Path, help="Input S1d Labs hashed Parquet file")
     parser.add_argument("--out-dir", required=True, type=Path, help="Output directory for Parquet cubes")
-    parser.add_argument("--state", required=True, help="State code (e.g. UP, KA, DL)")
+    parser.add_argument("--state", default="", help="State code (auto-inferred from `source` e.g. S24 if omitted)")
     parser.add_argument("--state-name", default="", help="Human-readable state name")
-    parser.add_argument("--roll", required=True, help="Roll cycle ID (e.g. rev_2025_final, sir_2026_draft)")
+    parser.add_argument("--roll", default="", help="Roll cycle ID (auto-inferred from `roll` column if omitted)")
     parser.add_argument(
         "--quality-tier",
         default="preliminary",
@@ -559,7 +637,7 @@ def main(argv: list[str] | None = None) -> int:
 
     meta = RollMetadata(
         state_code=args.state,
-        state_name=args.state_name or args.state.upper(),
+        state_name=args.state_name,
         roll_id=args.roll,
         data_quality_tier=args.quality_tier,
         quality_note=args.quality_note,

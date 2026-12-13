@@ -2,16 +2,19 @@
 
 Runs fail-closed zero-PII inspection first, then profiles:
 - Exact Parquet schema, Arrow types, row counts, and compression footprint
+- Auto-detected `roll`, official ECI state code & PDF filename template from `source`
 - Per-column null rates and structural cardinality
-- Distinct value distributions for `gender`, `status_code`, and `relation_type`
+- Distinct value distributions for `roll`, `epic_format`, `gender`, `status_code`, `relation_type`
+- Per-field OCR/parse flag rates (`flagged_fields`) & raw vs unflagged crowded-house counts
 - Age sanity and 0/5 age-heaping rate
-- Deterministic hash consistency (`name_token`, `house_token`, kinship match rate)
+- Deterministic hash consistency (`epic_token`, `name_token`, `house_token`, kinship match rate)
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -22,19 +25,32 @@ import pyarrow.parquet as pq
 from india_electoral_mcp.pii_guard import _normalize_col, _quote_ident, inspect_input_parquet_for_pii
 
 COLUMN_ALIASES: dict[str, tuple[str, ...]] = {
+    "roll": ("roll", "roll_id", "revision", "roll_cycle"),
     "ac_no": ("ac_no", "ac_number", "ac_num", "ac", "constituency_no", "assembly_no"),
     "part_no": ("part_no", "part_number", "part_num", "part", "booth_no", "booth_number", "ps_no"),
     "serial_no": ("serial_no", "sl_no", "s_no", "sr_no"),
-    "section": ("section", "section_no", "section_name", "locality"),
+    "source": ("source", "source_pdf", "pdf_file"),
+    "section": ("section", "section_name", "locality"),
+    "epic_token": ("epic_token", "epic_hash"),
+    "epic_format": ("epic_format",),
+    "epic_series": ("epic_series", "epic_prefix"),
     "name_token": ("name_token", "name_hash", "elector_name_token", "voter_name_token"),
     "relation_type": ("relation_type", "rel_type", "relation"),
-    "relation_name_token": ("relation_name_token", "relation_name_hash", "rel_name_token", "relative_name_token"),
+    "relation_name_token": (
+        "relation_name_token",
+        "relation_name_hash",
+        "rel_name_token",
+        "relative_name_token",
+    ),
     "house_token": ("house_token", "house_hash", "house_no_token"),
     "age": ("age", "elector_age", "voter_age"),
     "gender": ("gender", "sex"),
-    "epic_series": ("epic_series", "epic_prefix"),
     "status_code": ("status_code", "status", "deletion_status", "del_status"),
+    "flagged_fields": ("flagged_fields",),
+    "deleted_in_final": ("deleted_in_final",),
 }
+
+ECI_STATE_IN_SOURCE_RE = re.compile(r"EROLLGEN-([SU][0-9]{2})-", re.IGNORECASE)
 
 
 def detect_column_mapping(
@@ -60,6 +76,40 @@ def detect_column_mapping(
                 break
         resolved[canonical] = found
     return resolved
+
+
+def infer_source_pdf_template(
+    con: duckdb.DuckDBPyConnection,
+    parquet_path: str | Path,
+    source_col: str | None,
+) -> tuple[str | None, str | None]:
+    """Infer official ECI state code (e.g. S24) and PDF template from `source` column."""
+    if not source_col:
+        return None, None
+    qsrc = _quote_ident(source_col)
+    row = con.execute(
+        f"""
+        SELECT
+            REGEXP_REPLACE(
+                REGEXP_REPLACE(CAST({qsrc} AS VARCHAR), '(EROLLGEN-[SU][0-9]{{2}}-)[0-9]+(-)', '\\1{{ac}}\\2'),
+                '-[0-9]+(-[A-Z]+\\.pdf)$',
+                '-{{part}}\\1'
+            ) AS tmpl,
+            COUNT(*) AS cnt
+        FROM read_parquet(?)
+        WHERE {qsrc} IS NOT NULL
+        GROUP BY 1
+        ORDER BY cnt DESC
+        LIMIT 1
+        """,
+        [str(parquet_path)],
+    ).fetchone()
+    if not row or not row[0]:
+        return None, None
+    tmpl = str(row[0])
+    m = ECI_STATE_IN_SOURCE_RE.search(tmpl)
+    eci_state = m.group(1).upper() if m else None
+    return eci_state, tmpl
 
 
 @dataclass(frozen=True)
@@ -90,6 +140,9 @@ def profile_parquet_file(
         row_count = int(meta.num_rows)
 
         col_map = detect_column_mapping(schema.names, overrides=column_overrides)
+        eci_state_code, source_pdf_template = infer_source_pdf_template(
+            con, path, col_map.get("source")
+        )
 
         # Per-column null & distinct stats
         col_profiles: list[dict[str, Any]] = []
@@ -114,7 +167,7 @@ def profile_parquet_file(
 
         # Categorical distributions (strictly non-PII categoricals only)
         distributions: dict[str, list[dict[str, Any]]] = {}
-        for cat_key in ("gender", "status_code", "relation_type"):
+        for cat_key in ("roll", "epic_format", "gender", "status_code", "relation_type"):
             actual = col_map.get(cat_key)
             if not actual:
                 continue
@@ -137,6 +190,30 @@ def profile_parquet_file(
                 }
                 for val, cnt in rows
             ]
+
+        # Flagged fields OCR/parse audit
+        flagged_stats: dict[str, Any] = {}
+        if col_map.get("flagged_fields"):
+            qff = _quote_ident(col_map["flagged_fields"])
+            flagged_rows = con.execute(
+                f"SELECT COUNT(*) FILTER (WHERE len({qff}) > 0) FROM read_parquet(?)",
+                [str(path)],
+            ).fetchone()[0]
+            by_field = con.execute(
+                f"""
+                SELECT f, COUNT(*) AS cnt
+                FROM (SELECT UNNEST({qff}) AS f FROM read_parquet(?))
+                GROUP BY 1
+                ORDER BY cnt DESC
+                LIMIT 20
+                """,
+                [str(path)],
+            ).fetchall()
+            flagged_stats = {
+                "flagged_rows_count": int(flagged_rows),
+                "flagged_rows_pct": round((flagged_rows / row_count) * 100.0, 2) if row_count else 0.0,
+                "by_field": [{"field": f, "count": int(c)} for f, c in by_field],
+            }
 
         # Age sanity diagnostics
         age_stats: dict[str, Any] = {}
@@ -211,29 +288,28 @@ def profile_parquet_file(
                 "acs_count": int(ac_cnt),
                 "booths_count": int(booth_cnt),
                 "observed_part_gap_count": int(gap_cnt),
+                "inferred_eci_state_code": eci_state_code,
+                "inferred_source_pdf_template": source_pdf_template,
             }
 
         # Hash token consistency & kinship match check (zero raw tokens printed)
         token_stats: dict[str, Any] = {}
-        for tok_key in ("name_token", "relation_name_token", "house_token"):
+        for tok_key in ("epic_token", "name_token", "relation_name_token", "house_token"):
             actual = col_map.get(tok_key)
             if not actual:
                 continue
             qtok = _quote_ident(actual)
-            min_len, max_len, dist_cnt = con.execute(
+            field_type = str(schema.field(actual).type)
+            dist_cnt, non_null_cnt = con.execute(
                 f"""
-                SELECT
-                    MIN(LENGTH(CAST({qtok} AS VARCHAR))),
-                    MAX(LENGTH(CAST({qtok} AS VARCHAR))),
-                    COUNT(DISTINCT {qtok})
+                SELECT COUNT(DISTINCT {qtok}), COUNT({qtok})
                 FROM read_parquet(?)
-                WHERE {qtok} IS NOT NULL AND TRIM(CAST({qtok} AS VARCHAR)) <> ''
                 """,
                 [str(path)],
             ).fetchone()
             token_stats[tok_key] = {
-                "min_length": int(min_len) if min_len is not None else None,
-                "max_length": int(max_len) if max_len is not None else None,
+                "arrow_type": field_type,
+                "non_null_count": int(non_null_cnt),
                 "distinct_count": int(dist_cnt),
             }
 
@@ -274,7 +350,7 @@ def profile_parquet_file(
                  AND b.part_no = hn.part_no
                  AND b.house_token = hn.house_token
                  AND b.rel_token = hn.name_token
-                WHERE b.rel_token IS NOT NULL AND TRIM(CAST(b.rel_token AS VARCHAR)) <> ''
+                WHERE b.rel_token IS NOT NULL
                 """,
                 [str(path)],
             ).fetchone()
@@ -291,6 +367,7 @@ def profile_parquet_file(
             "pii_guard_passed": pii_report.passed,
             "detected_column_mapping": col_map,
             "structural_stats": structural_stats,
+            "flagged_stats": flagged_stats,
             "age_stats": age_stats,
             "token_stats": token_stats,
             "distributions": distributions,
@@ -312,7 +389,15 @@ def format_markdown_report(profile: dict[str, Any]) -> str:
     if st:
         lines.append(
             f"- **Structure:** `{st['acs_count']:,}` ACs | `{st['booths_count']:,}` Booths | "
-            f"`{st['observed_part_gap_count']:,}` observed part-number gaps"
+            f"`{st['observed_part_gap_count']:,}` observed part-number gaps | "
+            f"ECI State: `{st.get('inferred_eci_state_code') or 'unknown'}`"
+        )
+        if st.get("inferred_source_pdf_template"):
+            lines.append(f"- **PDF Template:** `{st['inferred_source_pdf_template']}`")
+    fl = profile.get("flagged_stats") or {}
+    if fl:
+        lines.append(
+            f"- **S1d Flagged Rows:** `{fl['flagged_rows_count']:,}` ({fl['flagged_rows_pct']}%)"
         )
     age = profile.get("age_stats") or {}
     if age:

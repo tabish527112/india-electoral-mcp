@@ -65,9 +65,20 @@ SERVER_INSTRUCTIONS = (
 )
 
 
-def create_server(cube_dir: str | Path | None = None) -> MCPServer:
+def create_server(
+    cube_dir: str | Path | None = None,
+    *,
+    cube_base_url: str | None = None,
+    cache_dir: str | Path | None = None,
+    remote_cache: Any | None = None,
+) -> MCPServer:
     """Construct and wire the 6-tool read-only `india-electoral-mcp` MCPServer instance."""
-    store = CubeStore(cube_dir=cube_dir)
+    store = CubeStore(
+        cube_dir=cube_dir,
+        cube_base_url=cube_base_url,
+        cache_dir=cache_dir,
+        remote_cache=remote_cache,
+    )
     mcp = MCPServer(
         name="india-electoral-mcp",
         title="India Electoral Roll & Micro-Demographic MCP",
@@ -356,6 +367,17 @@ def main(argv: list[str] | None = None) -> int:
         help="Directory containing booth/ac/state Parquet cubes (or set INDIA_ELECTORAL_CUBE_DIR).",
     )
     parser.add_argument(
+        "--cube-base-url",
+        default=None,
+        help="HTTPS base URL for lazy remote Parquet cube caching (or set INDIA_ELECTORAL_CUBE_BASE_URL).",
+    )
+    parser.add_argument(
+        "--cache-dir",
+        type=Path,
+        default=None,
+        help="Local cache directory for remote cubes (default: ~/.cache/india-electoral-mcp).",
+    )
+    parser.add_argument(
         "--transport",
         choices=["stdio", "streamable-http"],
         default="stdio",
@@ -365,7 +387,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--port", type=int, default=8765, help="Port bind for streamable-http.")
     args = parser.parse_args(argv)
 
-    server = create_server(cube_dir=args.cube_dir)
+    server = create_server(
+        cube_dir=args.cube_dir,
+        cube_base_url=args.cube_base_url,
+        cache_dir=args.cache_dir,
+    )
     if args.transport == "streamable-http":
         server.run(
             transport="streamable-http",

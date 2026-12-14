@@ -157,34 +157,68 @@ def _expand_eci_download_url(
 class CubeStore:
     """Read-only DuckDB query engine over zero-PII Booth/AC/State Parquet Cubes."""
 
-    def __init__(self, cube_dir: str | Path | None = None) -> None:
+    def __init__(
+        self,
+        cube_dir: str | Path | None = None,
+        *,
+        cube_base_url: str | None = None,
+        cache_dir: str | Path | None = None,
+        remote_cache: Any | None = None,
+    ) -> None:
+        from india_electoral_mcp.cube_cache import RemoteCubeCache
+
         env_dir = os.environ.get("INDIA_ELECTORAL_CUBE_DIR")
-        if cube_dir is not None:
+        env_url = os.environ.get("INDIA_ELECTORAL_CUBE_BASE_URL")
+
+        if remote_cache is not None:
+            self.remote_cache: RemoteCubeCache | None = remote_cache
+            self.cube_dir = Path(cube_dir) if cube_dir is not None else self.remote_cache.local_dir
+        elif cube_dir is not None:
+            self.remote_cache = None
             self.cube_dir = Path(cube_dir)
+        elif cube_base_url:
+            self.remote_cache = RemoteCubeCache(cube_base_url, cache_dir=cache_dir)
+            self.cube_dir = self.remote_cache.local_dir
         elif env_dir:
+            self.remote_cache = None
             self.cube_dir = Path(env_dir)
+        elif env_url:
+            self.remote_cache = RemoteCubeCache(env_url, cache_dir=cache_dir)
+            self.cube_dir = self.remote_cache.local_dir
         else:
+            self.remote_cache = None
             self.cube_dir = Path.cwd() / "data" / "cubes"
 
     def _discover_files(self, filename: str) -> list[str]:
-        """Find all matching Parquet files (flat or nested per-run)."""
+        """Find all matching Parquet files (flat, nested, or lazy-fetched remote core cubes)."""
+        if self.remote_cache is not None:
+            from india_electoral_mcp.cube_cache import CORE_CUBE_SCHEMAS
+
+            if filename in CORE_CUBE_SCHEMAS:
+                self.remote_cache.ensure_core_cubes()
         if not self.cube_dir.exists():
             return []
-        return sorted(str(p) for p in self.cube_dir.rglob(filename) if p.is_file())
+        return sorted(
+            str(p)
+            for p in self.cube_dir.rglob(filename)
+            if p.is_file() and not p.name.startswith(".")
+        )
 
     def _discover_booth_files(self, state_code: str | None = None) -> list[str]:
-        """Discover booth_cube Parquet files across flat, nested, and state-partitioned layouts.
+        """Discover booth_cube Parquet files across flat, nested, state-partitioned, and remote cache layouts.
 
-        Correctly handles mixed layouts and prunes other-state `state_code=<OTHER>` partitions
-        without silently dropping nested roll partitions (Critic P1-1 fix).
+        Correctly handles mixed layouts, skips hidden temp dotfiles, and prunes other-state
+        `state_code=<OTHER>` partitions without silently dropping nested roll partitions.
         """
+        if self.remote_cache is not None and state_code:
+            self.remote_cache.ensure_state_booth_cubes(state_code)
         if not self.cube_dir.exists():
             return []
         target_state = state_code.strip().upper() if state_code else None
         matched: set[str] = set()
 
         for p in self.cube_dir.rglob("*.parquet"):
-            if not p.is_file():
+            if not p.is_file() or p.name.startswith("."):
                 continue
             rel_parts = p.relative_to(self.cube_dir).parts
             # Check if file resides inside a `booth_cube/state_code=<CODE>/` partition anywhere in tree

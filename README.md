@@ -29,16 +29,19 @@ uv pip install --python .venv/bin/python -e ".[dev]"
   --missing-parts 0 \
   --partition-by-state
 
-# 3. Run the 6-tool read-only MCP Server (stdio or Streamable HTTP)
+# 3. Run the 6-tool read-only MCP Server (local cubes OR lazy HTTPS remote mirror cache)
 .venv/bin/india-electoral-mcp --cube-dir data/cubes --transport stdio
+.venv/bin/india-electoral-mcp --cube-base-url https://<your-r2-or-hf-mirror> --transport stdio
 .venv/bin/india-electoral-mcp --cube-dir data/cubes --transport streamable-http --port 8765
 
-# 4. Run full test suite (PII guard + Phase 0 cubes + 6-tool MCP protocol tests)
+# 4. Run full test suite (PII guard + Phase 0 cubes + 6-tool MCP + 4,120-AC + remote cache)
 .venv/bin/pytest -v
 ```
 
 ## MCP Surface (`docs/mcp-server-spec.md`)
 - **6 Read-Only Tools:** `get_revision_calendar`, `get_constituency_summary`, `get_booth_demographics`, `find_roll_anomalies`, `compare_demographics`, `get_citizen_action_guide`
+- **Nationwide AC Name Resolution:** Bundles `4,120` MIT-licensed ECI Assembly Constituencies (`src/india_electoral_mcp/data/ac_directory.json`) across all 31 States & UTs with Legislative Assemblies (extensible via `INDIA_ELECTORAL_AC_CATALOG`).
+- **Lazy HTTPS Auto-Cache:** Setting `INDIA_ELECTORAL_CUBE_BASE_URL` (or `--cube-base-url`) fetches `<3.5 MB` core cubes on demand and lazy-caches per-state booth partitions into `~/.cache/india-electoral-mcp/` with strict SSRF, schema, and zero-PII verification before promotion.
 - **3 MCP Resources:** `electoral://catalog/states`, `electoral://schema/v1`, `electoral://calendar/india`
 - **2 MCP Prompts:** `audit_constituency`, `booth_demographic_brief`
 - **Antigravity / Jetski Plugin:** [`plugin/india-electoral-analyst/`](plugin/india-electoral-analyst/) (`.mcp.json`, `SKILL.md` with mandatory ECI PDF verification gate, and reusable civic audit workflows)

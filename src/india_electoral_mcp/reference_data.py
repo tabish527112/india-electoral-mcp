@@ -6,6 +6,8 @@ Zero voter PII is stored, requested, or echoed in error messages anywhere in thi
 
 from __future__ import annotations
 
+import functools
+import importlib.resources
 import json
 import os
 from dataclasses import dataclass
@@ -85,21 +87,6 @@ for _st in INDIA_STATES:
     for _key in (_st.eci_code, _st.iso_code, _st.name, *_st.aliases):
         _STATE_LOOKUP[_key.strip().lower()] = _st
 
-# Starter verified AC directory (extensible via INDIA_ELECTORAL_AC_CATALOG JSON file).
-DEFAULT_AC_DIRECTORY: tuple[dict[str, Any], ...] = (
-    {"state_code": "S24", "ac_no": 1, "ac_name": "Behat", "district": "Saharanpur", "category": "GEN"},
-    {"state_code": "S24", "ac_no": 2, "ac_name": "Nakur", "district": "Saharanpur", "category": "GEN"},
-    {"state_code": "S24", "ac_no": 3, "ac_name": "Saharanpur Nagar", "district": "Saharanpur", "category": "GEN"},
-    {"state_code": "S24", "ac_no": 4, "ac_name": "Saharanpur", "district": "Saharanpur", "category": "GEN"},
-    {"state_code": "S24", "ac_no": 173, "ac_name": "Lucknow East", "district": "Lucknow", "category": "GEN"},
-    {"state_code": "S24", "ac_no": 388, "ac_name": "Varanasi North", "district": "Varanasi", "category": "GEN"},
-    {"state_code": "S10", "ac_no": 173, "ac_name": "Jayanagar", "district": "Bengaluru Urban", "category": "GEN"},
-    {"state_code": "S10", "ac_no": 174, "ac_name": "Mahadevapura", "district": "Bengaluru Urban", "category": "SC"},
-    {"state_code": "U05", "ac_no": 40, "ac_name": "New Delhi", "district": "New Delhi", "category": "GEN"},
-    {"state_code": "U05", "ac_no": 50, "ac_name": "Greater Kailash", "district": "South Delhi", "category": "GEN"},
-)
-
-
 def resolve_state(query: str) -> StateInfo:
     """Resolve an ECI code ('S24'), ISO-2 ('UP'), or unambiguous state name.
 
@@ -129,14 +116,54 @@ def resolve_state(query: str) -> StateInfo:
     )
 
 
+@functools.lru_cache(maxsize=1)
+def _load_bundled_ac_directory() -> tuple[dict[str, Any], ...]:
+    """Load the bundled 4,120-AC MIT-licensed ECI constituency directory."""
+    data_file = importlib.resources.files("india_electoral_mcp").joinpath("data/ac_directory.json")
+    raw = json.loads(data_file.read_text(encoding="utf-8"))
+    entries = raw.get("entries", [])
+    return tuple(
+        {
+            "state_code": str(e["s"]).upper(),
+            "ac_no": int(e["n"]),
+            "ac_name": str(e["a"]).strip(),
+            "category": str(e.get("c", "GEN")).upper(),
+            "pc_name": str(e.get("p", "")).strip(),
+        }
+        for e in entries
+    )
+
+
 def _load_ac_directory() -> list[dict[str, Any]]:
-    records = list(DEFAULT_AC_DIRECTORY)
+    by_key: dict[tuple[str, int], dict[str, Any]] = {
+        (r["state_code"], int(r["ac_no"])): r for r in _load_bundled_ac_directory()
+    }
     custom_path = os.environ.get("INDIA_ELECTORAL_AC_CATALOG")
     if custom_path and Path(custom_path).is_file():
         loaded = json.loads(Path(custom_path).read_text(encoding="utf-8"))
-        if isinstance(loaded, list):
-            records.extend(loaded)
-    return records
+        items = loaded.get("entries", []) if isinstance(loaded, dict) else loaded
+        if isinstance(items, list):
+            for rec in items:
+                if not isinstance(rec, dict):
+                    continue
+                st = str(rec.get("state_code", rec.get("s", ""))).strip().upper()
+                ac = rec.get("ac_no", rec.get("n"))
+                name = str(rec.get("ac_name", rec.get("a", ""))).strip()
+                if st and ac is not None and name:
+                    by_key[(st, int(ac))] = {
+                        "state_code": st,
+                        "ac_no": int(ac),
+                        "ac_name": name,
+                        "category": str(rec.get("category", rec.get("c", "GEN"))).upper(),
+                        "pc_name": str(rec.get("pc_name", rec.get("p", ""))).strip(),
+                    }
+    return list(by_key.values())
+
+
+def _normalize_ac_label(name: str) -> str:
+    return " ".join(
+        ch for ch in "".join(c if c.isalnum() else " " for c in name.lower()).split()
+    )
 
 
 def resolve_ac_number(
@@ -150,7 +177,7 @@ def resolve_ac_number(
     Never echoes raw caller strings in ValueError messages.
     """
     st = state_code.strip().upper()
-    directory = [r for r in _load_ac_directory() if str(r.get("state_code", "")).upper() == st]
+    directory = [r for r in _load_ac_directory() if r["state_code"] == st]
 
     if ac_no is not None:
         if not (1 <= int(ac_no) <= 65535):
@@ -165,21 +192,39 @@ def resolve_ac_number(
         raise ValueError("Provide either `ac_no` (integer 1..65535) or `ac_query` (constituency name).")
 
     q = ac_query.strip().lower()
-    if q.isdigit():
+    if q.isascii() and q.isdigit():
         return resolve_ac_number(st, ac_no=int(q))
 
-    for rec in directory:
-        if str(rec.get("ac_name", "")).strip().lower() == q:
-            return int(rec["ac_no"]), str(rec["ac_name"])
-    matches = [rec for rec in directory if q in str(rec.get("ac_name", "")).strip().lower()]
+    q_norm = _normalize_ac_label(q)
+    if not q_norm:
+        raise ValueError("Provide a valid constituency name or integer `ac_no` (1..65535).")
+
+    # 1. Exact case-insensitive / normalized match (disambiguate duplicate same-state names!)
+    exact = [rec for rec in directory if _normalize_ac_label(rec["ac_name"]) == q_norm]
+    if len(exact) == 1:
+        return int(exact[0]["ac_no"]), str(exact[0]["ac_name"])
+    if len(exact) > 1:
+        names = ", ".join(
+            f"{m['ac_no']}:{m['ac_name']}" + (f" ({m['pc_name']})" if m.get("pc_name") else "")
+            for m in exact[:6]
+        )
+        raise ValueError(
+            f"Ambiguous ac_query in {st}; multiple constituencies share this name: {names}. Specify ac_no."
+        )
+
+    # 2. Substring match
+    matches = [rec for rec in directory if q_norm and q_norm in _normalize_ac_label(rec["ac_name"])]
     if len(matches) == 1:
         return int(matches[0]["ac_no"]), str(matches[0]["ac_name"])
     if len(matches) > 1:
-        names = ", ".join(f"{m['ac_no']}:{m['ac_name']}" for m in matches[:5])
+        names = ", ".join(
+            f"{m['ac_no']}:{m['ac_name']}" + (f" ({m['pc_name']})" if m.get("pc_name") else "")
+            for m in matches[:6]
+        )
         raise ValueError(f"Ambiguous ac_query in {st}; matching constituencies: {names}. Specify ac_no.")
 
     raise ValueError(
-        f"Could not resolve constituency name in {st} from bundled AC directory. "
+        f"Could not resolve constituency name in {st} from bundled 4,120-AC directory. "
         f"Pass integer `ac_no` directly or configure INDIA_ELECTORAL_AC_CATALOG."
     )
 

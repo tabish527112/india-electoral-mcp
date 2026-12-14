@@ -188,13 +188,22 @@ class RemoteCubeCache:
             raise ValueError("Resolved cache path escapes cache directory.")
         return target
 
-    def _download_and_verify(self, rel_path: str, expected_schema: pa.Schema) -> Path | None:
+    def _download_and_verify(
+        self,
+        rel_path: str,
+        expected_schema: pa.Schema,
+        *,
+        remote_rel_path: str | None = None,
+    ) -> Path | None:
         """Atomically fetch, zero-PII verify, schema-validate, and promote a Parquet file."""
         target = self._safe_target_path(rel_path)
         if target.is_file():
             return target
 
-        url = f"{self.base_url}/{rel_path.lstrip('/')}"
+        remote_key = (remote_rel_path or rel_path).lstrip("/")
+        if ".." in remote_key or "\x00" in remote_key or not remote_key.endswith(".parquet"):
+            raise ValueError("Unsafe remote relative cube path rejected.")
+        url = f"{self.base_url}/{remote_key}"
         try:
             payload = self._fetcher(url, self.timeout_seconds, MAX_SINGLE_CUBE_BYTES)
         except urllib.error.HTTPError as exc:
@@ -226,7 +235,11 @@ class RemoteCubeCache:
         return self.local_dir
 
     def ensure_state_booth_cubes(self, state_code: str) -> list[Path]:
-        """Lazy-fetch all booth cube roll partitions listed in manifest for `state_code`."""
+        """Lazy-fetch all booth cube roll partitions listed in manifest for `state_code`.
+
+        Supports both nested R2/HuggingFace paths (`booth_cube/state_code=S24/<roll>.parquet`)
+        and flat GitHub Releases asset names (`booth_cube__S24__<roll>.parquet`).
+        """
         st = state_code.strip().upper()
         if not STATE_CODE_RE.match(st):
             raise ValueError("Invalid ECI state_code for remote booth cache fetch.")
@@ -247,13 +260,22 @@ class RemoteCubeCache:
         cached_files: list[Path] = []
         seen_paths: set[Path] = set()
         for rid in rolls:
-            rel_roll = f"booth_cube/state_code={st}/{rid}.parquet"
-            got = self._download_and_verify(rel_roll, BOOTH_CUBE_SCHEMA)
+            local_rel = f"booth_cube/state_code={st}/{rid}.parquet"
+            # 1. Nested R2 / HuggingFace layout
+            got = self._download_and_verify(local_rel, BOOTH_CUBE_SCHEMA)
+            # 2. Flat GitHub Releases asset layout (`booth_cube__S24__2024-ge-final.parquet`)
+            if got is None:
+                got = self._download_and_verify(
+                    local_rel,
+                    BOOTH_CUBE_SCHEMA,
+                    remote_rel_path=f"booth_cube__{st}__{rid}.parquet",
+                )
             if got is not None:
                 if got not in seen_paths:
                     seen_paths.add(got)
                     cached_files.append(got)
                 continue
+            # 3. Single-file per-state fallback
             rel_flat = f"booth_cube/state_code={st}/booth_cube.parquet"
             got_flat = self._download_and_verify(rel_flat, BOOTH_CUBE_SCHEMA)
             if got_flat is not None and got_flat not in seen_paths:

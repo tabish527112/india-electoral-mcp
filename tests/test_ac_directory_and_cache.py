@@ -212,3 +212,50 @@ def test_phase15_critic_p1_regressions(tmp_path: Path) -> None:
         resolve_ac_number("S24", ac_query="²")
     assert "²" not in str(uni_exc.value)
 
+
+def test_remote_cube_cache_supports_flat_github_release_assets(tmp_path: Path) -> None:
+    """Verify GitHub Releases flat asset naming (`booth_cube__S24__2024-ge-final.parquet`) resolves cleanly."""
+    origin = tmp_path / "flat_release"
+    raw = _generate_realistic_s1d_parquet(
+        tmp_path / "s24_flat.parquet", num_acs=1, booths_per_ac=2, electors_per_booth=50
+    )
+    res = build_state_roll_cubes(
+        raw,
+        origin,
+        RollMetadata(state_code="S24", state_name="Uttar Pradesh", roll_id="2024-ge-final", data_quality_tier="note"),
+        partition_by_state=False,
+    )
+    # Expose ONLY flat GitHub Release asset filenames (no subdirectories!)
+    assets = {
+        "state_roll_manifest.parquet": Path(res.manifest_path).read_bytes(),
+        "state_cube.parquet": Path(res.state_cube_path).read_bytes(),
+        "ac_cube.parquet": Path(res.ac_cube_path).read_bytes(),
+        "booth_cube__S24__2024-ge-final.parquet": Path(res.booth_cube_path).read_bytes(),
+    }
+    base_url = "https://github.com/tabish527112/india-electoral-mcp/releases/download/v0.2.0-preview-cubes"
+
+    def flat_fetcher(url: str, _timeout: int, _max_bytes: int) -> bytes:
+        key = url.removeprefix(base_url + "/")
+        if key not in assets:
+            raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+        return assets[key]
+
+    cache = RemoteCubeCache(
+        base_url,
+        cache_dir=tmp_path / "gh_cache",
+        fetcher=flat_fetcher,
+        validate_dns=False,
+    )
+    srv = create_server(remote_cache=cache)
+    booth = _extract_tool_json(
+        _run(
+            srv.call_tool(
+                "get_booth_demographics",
+                {"state": "UP", "ac_query": "Behat", "part_no": 1, "roll_id": "2024-ge-final"},
+            )
+        )
+    )
+    assert booth["electors"]["total"] == 50
+    assert (cache.local_dir / "booth_cube" / "state_code=S24" / "2024-ge-final.parquet").is_file()
+
+

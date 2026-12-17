@@ -23,6 +23,7 @@ dev = [
 [project.scripts]
 iemcp-profile = "india_electoral_mcp.profiler:main"
 iemcp-build-cubes = "india_electoral_mcp.cube_builder:main"
+iemcp-merge-cubes = "india_electoral_mcp.cube_merger:main"
 india-electoral-mcp = "india_electoral_mcp.server:main"
 
 [tool.setuptools.packages.find]

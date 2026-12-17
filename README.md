@@ -23,22 +23,32 @@ uv pip install --python .venv/bin/python -e ".[dev]"
 # 2. Build verified zero-PII state-partitioned Booth/AC/State Parquet Cubes
 .venv/bin/iemcp-build-cubes \
   --input data/raw/<state_roll>.parquet \
-  --out-dir data/cubes/s24_2024 \
+  --out-dir data/cubes/runs/s24_2024 \
   --state-name "Uttar Pradesh" \
   --quality-tier note \
   --missing-parts 0 \
   --partition-by-state
 
-# 3. Run the 6-tool read-only MCP Server (local cubes OR lazy HTTPS remote mirror cache)
-.venv/bin/india-electoral-mcp --cube-dir data/cubes --transport stdio
-.venv/bin/india-electoral-mcp --cube-base-url https://<your-r2-or-hf-mirror> --transport stdio
-.venv/bin/india-electoral-mcp --cube-dir data/cubes --transport streamable-http --port 8765
+# 3. Merge multi-state/multi-roll runs into a verified <150 MiB mirror bundle (+ SHA256SUMS.txt)
+.venv/bin/iemcp-merge-cubes \
+  --runs-dir data/cubes/runs \
+  --out-dir dist/pan_india_cubes \
+  --flat-release-dir dist/gh_release_assets \
+  --overwrite
 
-# 4. Run full test suite (PII guard + Phase 0 cubes + 6-tool MCP + 4,120-AC + remote cache)
+# 4. Run the 6-tool read-only MCP Server (local cubes OR lazy HTTPS remote mirror cache)
+.venv/bin/india-electoral-mcp --cube-dir dist/pan_india_cubes --transport stdio
+.venv/bin/india-electoral-mcp --cube-base-url https://<your-r2-or-hf-mirror> --transport stdio
+.venv/bin/india-electoral-mcp --cube-dir dist/pan_india_cubes --transport streamable-http --port 8765
+
+# 5. Run full test suite (PII guard + Phase 0 cubes + merger + 6-tool MCP + 4,120-AC + remote cache)
 .venv/bin/pytest -v
 ```
 
-## MCP Surface (`docs/mcp-server-spec.md`)
+## Documentation & MCP Surface
+- **MCP Server Spec:** [`docs/mcp-server-spec.md`](docs/mcp-server-spec.md)
+- **Phase 0 Cube Schema Spec (`v1.0.0-rc1`):** [`docs/phase0-cube-schema-spec.md`](docs/phase0-cube-schema-spec.md)
+- **Pan-India `$0/mo` Mirroring Playbook (HuggingFace / Cloudflare R2 / GitHub Releases):** [`docs/pan-india-cube-mirroring.md`](docs/pan-india-cube-mirroring.md)
 - **6 Read-Only Tools:** `get_revision_calendar`, `get_constituency_summary`, `get_booth_demographics`, `find_roll_anomalies`, `compare_demographics`, `get_citizen_action_guide`
 - **Nationwide AC Name Resolution:** Bundles `4,120` MIT-licensed ECI Assembly Constituencies (`src/india_electoral_mcp/data/ac_directory.json`) across all 31 States & UTs with Legislative Assemblies (extensible via `INDIA_ELECTORAL_AC_CATALOG`).
 - **Lazy HTTPS Auto-Cache:** Setting `INDIA_ELECTORAL_CUBE_BASE_URL` (or `--cube-base-url`) fetches `<3.5 MB` core cubes on demand and lazy-caches per-state booth partitions into `~/.cache/india-electoral-mcp/` with strict SSRF, schema, and zero-PII verification before promotion.
